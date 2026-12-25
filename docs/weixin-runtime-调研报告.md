@@ -295,3 +295,128 @@
 | HiDPI / Escape 陷阱 | `skills/weixin-runtime/SKILL.md:134-149` |
 | Linux V2 图片不支持 | `USER_TEST.md:253`；`SKILL.md:75` |
 | 部署与卷 | `docker-compose.yml`；`Dockerfile:114-171` |
+
+---
+
+## 10. 补充调研（2026-12-25）：`ninehills/wx-cli-again` 能否替代 vendor 快照
+
+> 新增对象：https://github.com/ninehills/wx-cli-again（fork，HEAD `8999a6d`）
+> 顺藤摸到的上游真身：https://github.com/jackwener/wx-cli-again（HEAD `01f71f8`，tag `v0.6.4`）
+> 对比基准：本报告 §3 中 weixin-runtime 里 vendor 的 `wx-cli/`（weixin-runtime `a4c139d`）
+> 全部结论基于 `git clone` + `diff -r` + 源码阅读；未运行、未部署。
+
+### 10.1 三个层次的同一份代码（结论）
+
+| 层次 | 仓库 | 状态 | 与本报告 vendor 快照的关系 |
+| --- | --- | --- | --- |
+| 前身 | `jackwener/wx-cli` | **HTTP 451，DMCA 下架**（"Repository unavailable due to DMCA takedown…The notice has been publicly posted"） | 血缘源头，已不可访问 |
+| 私有主仓 | `botiverse/wx-cli` | **404（private）**，fork 的 README 明确写"源码与发布仓库…private" | 取不到，无法核对 |
+| **真身上游** | `jackwener/wx-cli-again` | 公开，**1.4k star**，19 commits，tag `v0.6.4`，HEAD 2026-12-21 | 与 vendor 快照**同源**，但**缺容器的 4 处 Linux 补丁**（见 10.2） |
+| 被调研对象 | `ninehills/wx-cli-again` | **`jackwener/wx-cli-again` 的 fork**，HEAD `8999a6d`（2026-12-11），4 commits，**0 tag / 0 release**，1 star | 落后上游 15 个提交；也**缺同样 4 处补丁** |
+| 本报告 vendor | `weixin-runtime/wx-cli/` | 快照，`Cargo.toml` 仍写 `repository = botiverse/wx-cli` | **第三态**：fork 的 12-11 基线 **+ ninehills 为容器加的补丁** |
+
+三点直接回答"是什么关系"：
+
+1. **是同一个项目的公开续作**，不是另起炉灶：`8999a6d` 是 `01f71f8` 的祖先（`git merge-base --is-ancestor` 为真），共有文件里 `src/` **仅 4 个文件不同**，其余**逐字节相同**。
+2. **`ninehills/wx-cli-again` 是二手 fork，不是主仓**：作者字段仍是 `jackwener`/`Bin.Chen`，README 仍写"上游 `botiverse/wx-cli` private"，即 fork 停在"上游还没迁到公开地址"的那个文档状态。
+3. **我们 vendor 的那份比这两个公开仓库都新（仅限 Linux 取键路径）**：4 处差异全部是容器/多进程相关（见 10.2），任何公开仓库都没有。
+
+### 10.2 代码同源程度与差异清单
+
+`diff -rq` 结果：`src/` 下仅 4 个文件不同，其余相同（包括 `daemon/query.rs`、`crypto/`、`attachment/`、`cli/` 主体）。
+
+| 文件 | fork `8999a6d` vs vendor | 上游 `01f71f8` vs vendor | 差异性质 |
+| --- | --- | --- | --- |
+| `scanner/linux.rs` | ~121 行 | ~121 行 | **关键**：vendor 支持**多进程**扫描 + **salt 邻接取键**；两者都只有 `find_wechat_pid()` 单进程 + `x'<hex>'` 模式 |
+| `scanner/mod.rs` | ~22 行 | ~22 行 | `collect_salt_adjacent_keys` 的 `cfg_attr`：vendor 为 `not(any(macos, linux, windows))`（**Linux 启用**），两者为 `not(any(macos, windows))`（**Linux 视为 dead_code**） |
+| `config.rs` | ~20 行 | ~20 行 | vendor 同时探测 `~/xwechat_files` 与 `~/Documents/xwechat_files`；两者只有后者 |
+| `cli/init.rs` | ~24 行 | ~30 行 | vendor 在 `wx init` 后**热重载** 运行中的 daemon（`Request::ReloadConfig`）；两者没有 |
+
+另：上游另有 fork **完全没有的新模块** `src/mcp/`、`src/intel/`、`src/kb/`、`src/media/`、`src/storage/`、`src/index/`、`src/biz/`、`src/html_report.rs`、`src/cli/extended.rs`——这些是 12-08 之后上游独有的能力增量。
+
+**含义**：vendor 快照 = 上游 12-11 基线 + 4 处"容器内 Linux 取键"补丁。这 4 处补丁恰好是我们在 §7 PoC#1 里最依赖的东西，**换任何一个公开仓库的现成代码都会把它丢掉**。
+
+### 10.3 能力边界与运行条件
+
+| 维度 | 读到的实现事实 |
+| --- | --- |
+| 能读什么 | 与 vendor 同源：会话/历史/搜索/未读/增量/联系人/群成员/群昵称/收藏/统计/导出/图片附件；**上游额外**：CJK FTS5 全量索引 `fast_search`、`context`（按 `local_id`/时间戳取前后文窗口）、`media`/`storage`（媒体与空间）、`biz`（公众号归档）、`intel`（群情报/承诺/关系）、`kb`（Obsidian 知识库）、`html_report` |
+| 能不能写 | **不能**。三份代码都没有 send/click/type；MCP 也只有只读工具 |
+| 取密钥方式 | **仍然依赖读进程内存**：Linux `open("/proc/<pid>/mem")`（`src/scanner/linux.rs:44,88-104`）；macOS `task_for_pid` + LLDB hook `CCCryptorCreate`。**两个公开仓库都没有** `ptrace`/`PR_SET_PTRACER`（grep 无命中）——`libptracer_any.so` 是 weixin-runtime 的 `csrc/` 自己加的 |
+| Linux 运行条件 | README 明确 `sudo wx init`（本报告 §3.5 的"容器内免 sudo"是 weixin-runtime 的补丁，不是上游能力） |
+| 平台 | `release.yml` 矩阵 5 个目标：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、**`aarch64-unknown-linux-gnu`**、`x86_64-pc-windows-msvc`。**arm64 可用**（Linux/ macOS 都有产物定义） |
+| macOS 可用性 | **有条件**：README "macOS 新用户必读"写明"现代 macOS + 完整 SIP + 官方原版微信（Hardened Runtime）下 `task_for_pid()` 与 `lldb`/`debugserver` 均被 `macOSTaskPolicy` 拦截，`sudo` 也大概率失败"，**推荐关闭 SIP 调试保护（`csrutil enable --without debug`）** |
+| 分发渠道 | GitHub tag 存在（`v0.6.4`）；**npm 不可用**：`@jackwener/wx-cli*` 最新仍是 `0.3.0`（2026-05-15），说明 `release.yml` 里 npm publish 因缺 `NPM_TOKEN` 被跳过（脚本显式 `skipping npm publish`） |
+
+**对我们的拓扑怎么解读 macOS 条件**：我们的微信跑在 **Linux 容器**里（Mac 只是 Docker 宿主），走的是 Linux 路径，**不受 SIP 约束**；但这也意味着"把 wx 直接跑在宿主 Mac、容器只做桌面"的替代架构**被 SIP 门槛否掉**，这条路线不用再评估。
+
+### 10.4 许可证、活跃度、发布
+
+| 项 | `ninehills/wx-cli-again`（fork） | `jackwener/wx-cli-again`（上游） |
+| --- | --- | --- |
+| 许可证 | Apache-2.0（`LICENSE` 全文 + `Cargo.toml`） | Apache-2.0（同） |
+| 提交 | 4（全部继承自上游，无自有提交） | 19（jackwener 主导 + Bin.Chen 参与） |
+| 最近提交 | 2026-12-11 | **2026-12-21** |
+| Tag / Release | **0 / 0** | `v0.6.4`（`release.yml` 定义 5 平台产物） |
+| Star | 1 | **1.4k** |
+| 版本号 | `0.6.4` | `0.6.4`（tag 后另有 15 个未发版提交） |
+| 法律前科 | 前身 `jackwener/wx-cli` 已被 **DMCA 下架（451）**，通知已公开张贴；续作换名/换地址重新上线 | 同左 |
+
+**结论**：fork 自身**没有任何独立维护活动**（0 自有提交、0 tag、1 star），把它当"可跟随的上游"没有意义；真正活跃的是 `jackwener/wx-cli-again`。同时必须把 **DMCA 前科**写进风险登记：权利人已经实际行使过一次下架权，这意味着 ①不要对外分发二进制/镜像，②内部使用时不要把它当成"有法律背书"的依赖。
+
+### 10.5 对"能否替代我们维护 vendor 快照"的判断
+
+**结论：不能替代，但应当改认上游坐标。**
+
+| 方案 | 判断 | 理由 |
+| --- | --- | --- |
+| 用 fork `ninehills/wx-cli-again` 直接替掉 vendor | ❌ 不可 | 能力倒退：丢掉多进程扫描、Linux salt 邻接取键、`~/xwechat_files` 探测、init 热重载——正好是容器场景的关键 4 处；且 fork 无 tag/无自有提交，等于换个地方继续自持 |
+| 用上游 `jackwener/wx-cli-again` 直接替掉 vendor | ⚠️ 需改造后可用 | 少 4 处 Linux 补丁 + 无 ptracer，直接换会在容器里**降低取键成功率**；但它是活跃上游（19 commits/1.4k star/tag/release），长期跟随价值最高 |
+| 保持 vendor + 把上游登记为 `jackwener/wx-cli-again` | ✅ **建议** | 现状可用；把 4 处补丁整理成可重放 patch，未来 rebase 到上游只做一次机械合并 |
+| 上游 + 4 patch + ptracer 的自维护分支（中期） | ✅ 备选 | 可额外拿到上游的 `fast_search`/`context`/`intel`/原生 MCP；代价是维护面从"读文件"扩大到"跟随上游 diff" |
+
+**为什么"能替代"这个问法本身有偏差**：我们真正需要自维护的不是"整个 wx-cli"，而是**4 处容器补丁 + 20 行 ptracer**。上游已经把 1.7 万行的读引擎维护得很好；把它当上游、把补丁当资产，比"整包 vendor 并自行演进"成本低一个量级。
+
+### 10.6 对现有方案与 PoC 的影响
+
+| 影响面 | 结论 |
+| --- | --- |
+| 读通道降级（`ReadChannel`：db/ui/auto） | **设计不变**。变的只是 `db` 实现的上游坐标；`auto` 的判据建议增加一条"`wx_doctor` 的 `critical_missing > 0` 或连续 N 次取键失败 → 退回 `ui`" |
+| wxid 身份判定（"只认本人 @"） | **不受影响**。`sender_username` 在三份代码中都存在（vendor `daemon/query.rs:2175-2215`；上游 `daemon/query.rs:2270, 2303`） |
+| @ 判定 | **仍无结构化 `atusers` 字段**。上游唯一相关实现是 `intel` 的 `owner_mentions`，做法是 `content.contains(&format!("@{}", kw))` 的**文本启发式**（`src/intel/mod.rs:309, 445-452`），不是协议字段 |
+| 新增可选能力 | 上游 `wx mcp`：**只读 30 工具 + 5 resources + 9 prompts**，HTTP 模式强制"仅回环绑定 + ≥24 位 Bearer + 常量时间 SHA-256 比较 + Host/Origin DNS-rebinding 防护"，另有 `--strip-wxid` 隐私模式（`src/mcp/mod.rs:1-10, 197-266`）。**这比 weixin-runtime 的 `/mcp`（含 `ui_tool`）更贴合我们的边界**，可作为"读 MCP"的候选实现，抵消 §6.4 中"不采用其 MCP"的部分理由 |
+| 分发/合规 | 不上 npm、不发布二进制；DMCA 前科入风险登记 |
+
+**五项 PoC 是否需要改：不取消任何一项，其中 3 项要加条件。**
+
+| PoC | 是否保留 | 调整 |
+| --- | --- | --- |
+| ① 容器内取密钥（Yama=1） | **保留并加重** | 必须**分别验证两份实现**：vendor 快照（多进程 + salt 邻接 + ptracer）vs 上游/ fork（单进程 + 仅 `x''` 模式、需 `sudo`）。若上游实现失败率明显更高，则"换上游"必须先带上 4 处补丁 + ptracer |
+| ② 未打开会话的落库时效 | 保留，不变 | 与代码版本无关 |
+| ③ 群 @ 的真实形态 | **保留，加口径** | 用上游 `intel::owner_mentions` 的同一口径（`@昵称` 文本包含）做人工标注比对；重点仍验证 `\u2005`、@所有人、引用回复、图片消息带 @ |
+| ④ 24h 长稳 + 磁盘 | **保留，加监控项** | 若启用上游 `fast_search`/`wx index`，会新增 FTS5 索引文件；`/config/.wx-cli/` 下需同时监控 `cache/`、索引、`topics/` |
+| ⑤ 首次解密 IO 干扰 | 保留，不变 | 与代码版本无关 |
+
+### 10.7 建议动作（只列调研结论，不含实现）
+
+1. **改认上游**：在 vendor 目录旁加一份 `UPSTREAM.md`，记录"真身上游 `jackwener/wx-cli-again` @ `01f71f8`、我们基线 `8999a6d`、4 处本地补丁清单、DMCA 前科"。
+2. **补丁资产化**：把 10.2 的 4 处差异整理成可重放 patch（`scanner/linux.rs` 多进程 + salt 邻接、`scanner/mod.rs` cfg、`config.rs` 路径、`cli/init.rs` 热重载），未来换上游只做一次机械 rebase。
+3. **短期不换代码**：PoC#1 未通过前不替换任何实现；通过后评估"上游 + 4 patch + ptracer"分支。
+4. **可选吸收**：若需要给模型提供"读 MCP"，优先评估上游 `wx mcp`（只读、回环、Bearer、可 `--strip-wxid`），而不是 weixin-runtime 的 30 工具全量网关。
+5. **合规**：不对外分发二进制/镜像；不把 DMCA 前科当成"已解决"。
+
+### 10.8 本节代码位置索引
+
+| 主题 | 位置（`jackwener/wx-cli-again` @ `01f71f8` / `ninehills/wx-cli-again` @ `8999a6d`） |
+| --- | --- |
+| Linux 单进程扫描（两仓库相同） | `src/scanner/linux.rs:44`（`find_wechat_pid()`）、`:90-92`（`open /proc/<pid>/mem`） |
+| salt 邻接取键在 Linux 被标 dead_code | `src/scanner/mod.rs:462`（`cfg_attr(not(any(macos, windows)), allow(dead_code))`） |
+| 仅探测 `Documents/xwechat_files` | `src/config.rs:284` |
+| vendor 侧对应补丁 | `weixin-runtime/wx-cli/src/scanner/linux.rs:79-163`、`scanner/mod.rs:459`、`config.rs:281-300`、`cli/init.rs:199-222` |
+| 上游原生 MCP（只读 30 工具） | `src/mcp/mod.rs:610-1042`（`list_tools`）；安全约束 `:197-266`（仅回环、≥24 位 token、常量时间比较、Host/Origin 校验） |
+| owner @ 文本启发式 | `src/intel/mod.rs:309, 445-452` |
+| 发送者 wxid（上游） | `src/daemon/query.rs:2270, 2303` |
+| macOS SIP 门槛 | `README.md` "macOS 新用户必读"（约 `:110-134`） |
+| 5 平台发布矩阵 | `.github/workflows/release.yml`（含 `aarch64-unknown-linux-gnu`） |
+| 版本/许可证 | `Cargo.toml`（`0.6.4`, `Apache-2.0`）；`LICENSE` |
+| 上游迁移说明 | 上游 HEAD 提交 `01f71f8` *docs: migrate repo/install links to public jackwener/wx-cli-again* |
